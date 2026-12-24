@@ -1,0 +1,82 @@
+
+name: ESP32 Automatic OTA
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "ESP32_OTA/**"
+      - ".github/workflows/ota.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: esp32-ota-main
+  cancel-in-progress: true
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Download source code
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Install Arduino CLI
+        uses: arduino/setup-arduino-cli@v2
+
+      - name: Install ESP32 board package
+        run: |
+          INDEX="https://espressif.github.io/arduino-esp32/package_esp32_index.json"
+          arduino-cli core update-index --additional-urls "$INDEX"
+          arduino-cli core install esp32:esp32@3.3.12 --additional-urls "$INDEX"
+
+      - name: Install sensor libraries
+        run: |
+          arduino-cli lib update-index
+          arduino-cli lib install "DHT sensor library" "Adafruit Unified Sensor"
+
+      - name: Compile and publish firmware
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          CURRENT=$(tr -d '[:space:]' < version.txt)
+          [[ "$CURRENT" =~ ^[0-9]+$ ]]
+
+          NEXT=$((10#$CURRENT + 1))
+
+          echo "Building firmware V$NEXT"
+
+          cp -r ESP32_OTA "$RUNNER_TEMP/"
+          SKETCH="$RUNNER_TEMP/ESP32_OTA/ESP32_OTA.ino"
+
+          grep -Eq '^[[:space:]]*const int VERSION[[:space:]]*=[[:space:]]*[0-9]+;' "$SKETCH"
+          grep -Fq 'httpUpdate.update' "$SKETCH"
+
+          sed -i -E "s/^[[:space:]]*const int VERSION[[:space:]]*=[[:space:]]*[0-9]+;/const int VERSION = $NEXT;/" "$SKETCH"
+
+          arduino-cli compile \
+            --fqbn esp32:esp32:esp32:PartitionScheme=no_fs \
+            --output-dir "$RUNNER_TEMP/ota-build" \
+            "$RUNNER_TEMP/ESP32_OTA"
+
+          FIRMWARE="firmware-v${NEXT}.bin"
+
+          test ! -e "$FIRMWARE"
+
+          cp "$RUNNER_TEMP/ota-build/ESP32_OTA.ino.bin" "$FIRMWARE"
+
+          printf '%s\n' "$NEXT" > version.txt
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add "$FIRMWARE" version.txt
+          git commit -m "Publish ESP32 firmware V$NEXT"
+          git push origin HEAD:main
